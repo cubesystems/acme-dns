@@ -81,6 +81,21 @@ Challenge errors use `{"error":"<code>"}`. `409` means multiple TXT records exis
 
 Update saved Certbot renewal settings to use this hook. Verify staging issuance, scheduled renewal and certificate reloads.
 
+## ACMEDNS clients
+
+The server also accepts the [ACMEDNS](https://github.com/joohoi/acme-dns#update-endpoint) update used by `certbot-dns-acmedns`, such as the Home Assistant Let's Encrypt add-on (`dns-acmedns`):
+
+```http
+POST /update
+X-Api-User: <client-id>
+X-Api-Key: <client-api-key>
+Content-Type: application/json
+
+{"subdomain":"<client-id>","txt":"<CERTBOT_VALIDATION>"}
+```
+
+The key selects the client and its one record, exactly as for `/v1/challenges`. `X-Api-User` and `subdomain` must both equal that client's `id`. Success returns `200 {"txt":"<value>"}`. Set the API URL to the server's HTTPS base URL without a trailing slash, and use the registration file format shown in the [acme-dns-client chart notes](charts/acme-dns-client/README.md#account-credentials), keyed by the certificate's DNS name. Neither `/register` nor a CNAME delegation is needed.
+
 ## Kubernetes cert-manager
 
 Install the separate [acme-dns-client Helm chart](charts/acme-dns-client/README.md) once per cluster. It uses the **same image and binary**, started with `--client-mode`, to connect cert-manager's built-in ACMEDNS solver to an existing acme-dns server. The server API stays unchanged and keeps the Cloudflare zone token. cert-manager uses only per-domain client keys.

@@ -81,6 +81,20 @@ impl Harness {
         .await
     }
 
+    async fn acmedns(&self, user: &str, key: &str, body: Value) -> Response {
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/update")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Api-User", user)
+            .header("X-Api-Key", key);
+        self.app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -475,6 +489,89 @@ fn configuration_rejects_cross_zone_names_and_duplicates() {
     data["arbitrary"] = json!("field");
     assert!(Config::parse(&data.to_string()).is_err());
     assert!(Config::parse("{private marker").is_err());
+}
+
+#[tokio::test]
+async fn acmedns_update_writes_the_keys_own_record() {
+    let h = Harness::new().await;
+    let (key, value) = ("k".repeat(43), "A".repeat(43));
+    for body in [
+        json!({"subdomain":"site-a", "txt":value}),
+        json!({"SubDomain":"site-a", "Txt":"B".repeat(43)}),
+    ] {
+        let response = h.acmedns("site-a", &key, body.clone()).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let reply = to_bytes(response.into_body(), 1024).await.unwrap();
+        let txt = body.get("txt").or(body.get("Txt")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply).unwrap(),
+            json!({"txt":txt})
+        );
+    }
+    let mock = h.dns.lock().await;
+    assert_eq!(mock.records, [record(1, SITE_A, &"B".repeat(43))]);
+}
+
+#[tokio::test]
+async fn acmedns_update_cannot_select_another_clients_record() {
+    let h = Harness::new().await;
+    let (key, value) = ("k".repeat(43), "A".repeat(43));
+    for (user, subdomain, status) in [
+        // The key belongs to site-a; naming site-b must not redirect the write.
+        ("site-b", "site-b", 401),
+        ("site-a", "site-b", 403),
+        ("site-b", "site-a", 403),
+        ("unknown", "unknown", 401),
+    ] {
+        let response = h
+            .acmedns(user, &key, json!({"subdomain":subdomain, "txt":value}))
+            .await;
+        assert_eq!(response.status(), status, "{user}/{subdomain}");
+    }
+    for key in ["invalid".to_owned(), "z".repeat(43)] {
+        let response = h
+            .acmedns("site-a", &key, json!({"subdomain":"site-a", "txt":value}))
+            .await;
+        assert_eq!(response.status(), 401);
+    }
+    assert!(h.dns.lock().await.calls.is_empty());
+}
+
+#[tokio::test]
+async fn acmedns_update_rejects_targets_queries_and_invalid_values() {
+    let h = Harness::new().await;
+    let key = "k".repeat(43);
+    for field in ["fulldomain", "recordName", "name", "url"] {
+        let mut body = json!({"subdomain":"site-a", "txt":"A".repeat(43)});
+        body[field] = json!(SITE_B);
+        assert_eq!(h.acmedns("site-a", &key, body).await.status(), 400);
+    }
+    assert_eq!(
+        h.acmedns("site-a", &key, json!({"subdomain":"site-a", "txt":"short"}))
+            .await
+            .status(),
+        400
+    );
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/update?url=https://evil.example")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Api-User", "site-a")
+                .header("X-Api-Key", &key)
+                .body(Body::from(
+                    json!({"subdomain":"site-a", "txt":"A".repeat(43)}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(h.dns.lock().await.calls.is_empty());
 }
 
 #[tokio::test]

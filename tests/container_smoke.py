@@ -21,7 +21,9 @@ def smoke(mode):
             f"type=bind,src={pathlib.Path('config.example.json').resolve()},dst=/config/clients.json,readonly",
         ]
         args = []
-        endpoints = [("/v1/challenges", 401), ("/v1/challenges/cleanup", 404), ("/update", 404)]
+        endpoints = [
+            ("/v1/challenges", 401), ("/v1/challenges/cleanup", 404), ("/update", 401), ("/register", 404),
+        ]
     else:
         settings = ["-e", "ACME_DNS_SERVER_URL=https://acme.example.com"]
         args = ["--client-mode"]

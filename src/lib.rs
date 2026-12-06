@@ -49,6 +49,7 @@ fn app(config: Config, dns: Dns) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/v1/challenges", post(upsert))
+        .route("/update", post(update))
         .with_state(state)
 }
 
@@ -69,57 +70,76 @@ async fn upsert(State(app): State<Arc<App>>, request: Request) -> Result<Respons
         .and_then(|h| h.strip_prefix("Bearer "))
         .filter(|token| base64url(token));
     let token = token.ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
-    let client = app
-        .clients
-        .iter()
-        .find(|client| {
-            client
-                .config
-                .token_sha256
-                .iter()
-                .any(|hash| bool::from(hash.as_bytes().ct_eq(digest.as_bytes())))
-        })
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let client = app.authenticate(token)?;
     let challenge: Challenge = read_json(request).await?;
     if !base64url(&challenge.value) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_value"));
     }
+    app.write(client, &challenge.value).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({"ok":true})),
+    )
+        .into_response())
+}
 
-    // Serialize list-then-write per location in this single container instance.
-    // No persistent lock/state and no claim of atomicity across multiple replicas.
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
-        let _lock = client.lock.lock().await;
-        app.dns
-            .upsert(&client.config.record_name, &challenge.value)
-            .await
-    })
-    .await;
-    let error = match result {
-        Ok(Ok(())) => {
-            eprintln!("event=upsert client={} status=200", client.config.id);
-            return Ok((
-                [(header::CACHE_CONTROL, "no-store")],
-                axum::Json(json!({"ok":true})),
-            )
-                .into_response());
-        }
-        Ok(Err(DnsError::MultipleRecords)) => {
-            ApiError(StatusCode::CONFLICT, "multiple_txt_records")
-        }
-        Ok(Err(DnsError::InvalidResponse)) => {
-            ApiError(StatusCode::BAD_GATEWAY, "dns_invalid_response")
-        }
-        Ok(Err(DnsError::Upstream)) => ApiError(StatusCode::BAD_GATEWAY, "dns_api_error"),
-        Err(_) => ApiError(StatusCode::GATEWAY_TIMEOUT, "dns_timeout"),
-    };
-    eprintln!(
-        "event=upsert client={} status={} code={}",
-        client.config.id,
-        error.0.as_u16(),
-        error.1
-    );
-    Err(error)
+/// ACMEDNS protocol, as used by certbot-dns-acmedns. The key alone selects the client and its
+/// record; the user and subdomain must name that same client.
+async fn update(State(app): State<Arc<App>>, request: Request) -> Result<Response, ApiError> {
+    let update = client::read_update(request).await?;
+    let client = app.authenticate(&update.token)?;
+    if update.user != client.config.id {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    app.write(client, &update.txt).await?;
+    Ok(client::update_response(update.txt))
+}
+
+impl App {
+    fn authenticate(&self, token: &str) -> Result<&Client, ApiError> {
+        let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+        self.clients
+            .iter()
+            .find(|client| {
+                client
+                    .config
+                    .token_sha256
+                    .iter()
+                    .any(|hash| bool::from(hash.as_bytes().ct_eq(digest.as_bytes())))
+            })
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))
+    }
+
+    async fn write(&self, client: &Client, value: &str) -> Result<(), ApiError> {
+        // Serialize list-then-write per location in this single container instance.
+        // No persistent lock/state and no claim of atomicity across multiple replicas.
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            let _lock = client.lock.lock().await;
+            self.dns.upsert(&client.config.record_name, value).await
+        })
+        .await;
+        let error = match result {
+            Ok(Ok(())) => {
+                eprintln!("event=upsert client={} status=200", client.config.id);
+                return Ok(());
+            }
+            Ok(Err(DnsError::MultipleRecords)) => {
+                ApiError(StatusCode::CONFLICT, "multiple_txt_records")
+            }
+            Ok(Err(DnsError::InvalidResponse)) => {
+                ApiError(StatusCode::BAD_GATEWAY, "dns_invalid_response")
+            }
+            Ok(Err(DnsError::Upstream)) => ApiError(StatusCode::BAD_GATEWAY, "dns_api_error"),
+            Err(_) => ApiError(StatusCode::GATEWAY_TIMEOUT, "dns_timeout"),
+        };
+        eprintln!(
+            "event=upsert client={} status={} code={}",
+            client.config.id,
+            error.0.as_u16(),
+            error.1
+        );
+        Err(error)
+    }
 }
 
 async fn read_json<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {

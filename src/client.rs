@@ -69,12 +69,15 @@ struct Update {
     txt: String,
 }
 
-#[derive(Deserialize)]
-struct Acknowledgement {
-    ok: bool,
+/// A validated ACMEDNS `/update` request. `user` and `subdomain` are equal; neither selects
+/// a DNS record.
+pub(crate) struct AcmeDnsUpdate {
+    pub(crate) token: String,
+    pub(crate) user: String,
+    pub(crate) txt: String,
 }
 
-async fn update(State(upstream): State<Upstream>, request: Request) -> Result<Response, ApiError> {
+pub(crate) async fn read_update(request: Request) -> Result<AcmeDnsUpdate, ApiError> {
     if request.uri().query().is_some() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "query_not_allowed"));
     }
@@ -105,13 +108,35 @@ async fn update(State(upstream): State<Upstream>, request: Request) -> Result<Re
     if !base64url(&challenge.txt) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_value"));
     }
+    Ok(AcmeDnsUpdate {
+        token,
+        user,
+        txt: challenge.txt,
+    })
+}
+
+pub(crate) fn update_response(txt: String) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({"txt":txt})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct Acknowledgement {
+    ok: bool,
+}
+
+async fn update(State(upstream): State<Upstream>, request: Request) -> Result<Response, ApiError> {
+    let challenge = read_update(request).await?;
 
     // The upstream authenticates the key and chooses its one configured DNS name.
     // Never accept an upstream URL or DNS target from the request, or follow redirects.
     let mut response = upstream
         .http
         .post(upstream.endpoint)
-        .bearer_auth(token)
+        .bearer_auth(challenge.token)
         .json(&json!({"value":challenge.txt}))
         .send()
         .await
@@ -146,11 +171,7 @@ async fn update(State(upstream): State<Upstream>, request: Request) -> Result<Re
             "upstream_invalid_response",
         ));
     }
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(json!({"txt":challenge.txt})),
-    )
-        .into_response())
+    Ok(update_response(challenge.txt))
 }
 
 fn transport_error(error: reqwest::Error) -> ApiError {
